@@ -170,6 +170,10 @@ def _auto_person_mask(rgb: torch.Tensor) -> tuple[torch.Tensor, str]:
             _SEG_LOAD_ERROR = ""
             logger.info("FlammaAutoCinema3D: loaded torchvision lraspp_mobilenet_v3_large on %s", device)
         except Exception as exc:
+            oom_type = getattr(torch.cuda, "OutOfMemoryError", ())
+            if oom_type and isinstance(exc, oom_type):
+                logger.warning("FlammaAutoCinema3D: transient CUDA OOM loading mask (%s); fallback for this frame", exc)
+                return _fallback_subject_mask(rgb), "fallback_runtime_error"
             logger.warning("FlammaAutoCinema3D: person segmentation load failed (%s); using offline prior", exc)
             _SEG_LOAD_FAILED = True
             _SEG_LOAD_ERROR = f"{type(exc).__name__}: {exc}"
