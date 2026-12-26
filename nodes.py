@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+import socket
 import time
 from typing import Any, Optional
 
@@ -152,8 +153,10 @@ def _auto_person_mask(rgb: torch.Tensor) -> tuple[torch.Tensor, str]:
         return _fallback_subject_mask(rgb), "fallback_error"
 
     device = rgb.device
-    try:
-        if _SEG_MODEL is None:
+    if _SEG_MODEL is None:
+        prev_timeout = socket.getdefaulttimeout()
+        try:
+            socket.setdefaulttimeout(20.0)
             from torchvision.models.segmentation import (
                 LRASPP_MobileNet_V3_Large_Weights,
                 lraspp_mobilenet_v3_large,
@@ -166,7 +169,16 @@ def _auto_person_mask(rgb: torch.Tensor) -> tuple[torch.Tensor, str]:
             _SEG_MODEL = model.to(device)
             _SEG_LOAD_ERROR = ""
             logger.info("FlammaAutoCinema3D: loaded torchvision lraspp_mobilenet_v3_large on %s", device)
-        elif next(_SEG_MODEL.parameters()).device != device:
+        except Exception as exc:
+            logger.warning("FlammaAutoCinema3D: person segmentation load failed (%s); using offline prior", exc)
+            _SEG_LOAD_FAILED = True
+            _SEG_LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+            return _fallback_subject_mask(rgb), "fallback_error"
+        finally:
+            socket.setdefaulttimeout(prev_timeout)
+
+    try:
+        if next(_SEG_MODEL.parameters()).device != device:
             _SEG_MODEL = _SEG_MODEL.to(device)
 
         h, w, _ = rgb.shape
@@ -188,10 +200,8 @@ def _auto_person_mask(rgb: torch.Tensor) -> tuple[torch.Tensor, str]:
             return _fallback_subject_mask(rgb), "fallback_lraspp_low_area"
         return mask, "lraspp_mobilenet_v3_large"
     except Exception as exc:
-        logger.warning("FlammaAutoCinema3D: person segmentation unavailable (%s); using offline prior", exc)
-        _SEG_LOAD_FAILED = True
-        _SEG_LOAD_ERROR = f"{type(exc).__name__}: {exc}"
-        return _fallback_subject_mask(rgb), "fallback_error"
+        logger.warning("FlammaAutoCinema3D: transient segmentation error (%s); fallback for this frame", exc)
+        return _fallback_subject_mask(rgb), "fallback_runtime_error"
 
 
 def grade_tensor_auto_cinema_3d(
