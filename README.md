@@ -1,13 +1,7 @@
 # ComfyUI_FlammaCinema
 
-GPU-native 35mm cinema color & depth post-processing custom node for ComfyUI (`FlammaAutoCinema3D`).
+GPU-accelerated 35mm cinema color & 3D depth post-processing node (`FlammaAutoCinema3D`) for ComfyUI:
+- `fuji_open` (recommended with `strength=0.72`): caps `night <= 0.25` so dark rooms keep open shadows while preserving Fuji Eterna daylight rolloff and warm skin.
+- `v1.1` / `v1.0`: full Auto-Cinema 3D presets.
 
-Runs directly on float32 `IMAGE` tensors on GPU (`VAEDecode` -> `FlammaAutoCinema3D` -> output) using only `torch` and `torchvision`:
-- Daylight highlight roll-off (`Fuji Eterna 250D` look)
-- Evening / night 3D subject-background depth separation (`Deep Chiaroscuro 3D`, `v1.1` / `v1.0`)
-- Automatic subject mask via `torchvision` `lraspp_mobilenet_v3_large` with an offline prior fallback
-- Optical vignette & deterministic 35mm film grain (`grain_seed`)
-
-## Installation
-
-Clone into `ComfyUI/custom_nodes/ComfyUI_FlammaCinema` and restart ComfyUI. No extra pip dependencies beyond `torch` and `torchvision`.
+Runs directly on float32 VAEDecode tensors on CUDA (~15–25 ms on RTX 5090), uses built-in `torchvision` `lraspp_mobilenet_v3_large` with an offline fallback prior, and exposes read-only `GET /flamma/cinema_status` on PromptServer to inspect the active mask backend and timing.

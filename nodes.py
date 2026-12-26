@@ -1,20 +1,24 @@
-"""ComfyUI GPU node: FlammaAutoCinema3D (Auto-Cinema 3D v1.1 / v1.0).
+"""ComfyUI GPU node: FlammaAutoCinema3D (Fuji-Open / Auto-Cinema 3D v1.1 / v1.0).
 
 Adaptive 35mm cinema color & depth post-processing running directly on the
 float32 VAEDecode IMAGE tensor BEFORE JPEG encoding:
-  - Daylight scenes: soft Fuji Eterna 250D highlight rolloff (zero blowout)
-  - Evening / night / 18+ scenes: Deep Chiaroscuro 3D depth separation with
-    legible backgrounds, warm skin pop, optical vignette & organic 35mm grain.
+  - fuji_open (with strength=0.72): caps night <= 0.25 so dark rooms stay open
+    and luminous while preserving daylight Fuji Eterna highlight rolloff & skin.
+  - v1.1 / v1.0: daylight Fuji Eterna 250D highlight rolloff <-> Deep Chiaroscuro
+    3D depth separation at night.
 
 Dependencies: only torch + torchvision (both pre-installed in splugeola/comfyui).
 Never raises on segmentation fallback so a GPU pod is never retired on CDN glitches.
+Exposes read-only GET /flamma/cinema_status on ComfyUI PromptServer to confirm
+whether torchvision lraspp_mobilenet_v3_large loaded or fell back to the prior.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-from typing import Optional
+import time
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -35,7 +39,30 @@ _M2 = (
 _MAT_CACHE: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 _SEG_MODEL = None
 _SEG_LOAD_FAILED = False
+_SEG_LOAD_ERROR = ""
 _VOC_PERSON_CLASS = 15
+_ROUTES_REGISTERED = False
+
+_STATUS: dict[str, Any] = {
+    "frames_processed": 0,
+    "last_version": "",
+    "last_strength": None,
+    "last_night_raw": None,
+    "last_night_used": None,
+    "last_mask_backend": "",
+    "last_mask_mean": None,
+    "last_ms": None,
+}
+
+
+def get_cinema_status() -> dict[str, Any]:
+    """Snapshot of FlammaAutoCinema3D runtime state (segmentation backend & timing)."""
+    return {
+        **_STATUS,
+        "seg_loaded": _SEG_MODEL is not None,
+        "seg_load_failed": _SEG_LOAD_FAILED,
+        "seg_load_error": _SEG_LOAD_ERROR,
+    }
 
 
 def _matrices(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -118,11 +145,11 @@ def _fallback_subject_mask(rgb: torch.Tensor) -> torch.Tensor:
     return torch.maximum(prior * 0.85, (skin_soft * 1.4).clamp(0.0, 1.0)).clamp(0.0, 1.0)
 
 
-def _auto_person_mask(rgb: torch.Tensor) -> torch.Tensor:
+def _auto_person_mask(rgb: torch.Tensor) -> tuple[torch.Tensor, str]:
     """Fast GPU person foreground mask using built-in torchvision LRASPP MobileNetV3 (12.9 MB)."""
-    global _SEG_MODEL, _SEG_LOAD_FAILED
+    global _SEG_MODEL, _SEG_LOAD_FAILED, _SEG_LOAD_ERROR
     if _SEG_LOAD_FAILED:
-        return _fallback_subject_mask(rgb)
+        return _fallback_subject_mask(rgb), "fallback_error"
 
     device = rgb.device
     try:
@@ -137,6 +164,8 @@ def _auto_person_mask(rgb: torch.Tensor) -> torch.Tensor:
             )
             model.eval()
             _SEG_MODEL = model.to(device)
+            _SEG_LOAD_ERROR = ""
+            logger.info("FlammaAutoCinema3D: loaded torchvision lraspp_mobilenet_v3_large on %s", device)
         elif next(_SEG_MODEL.parameters()).device != device:
             _SEG_MODEL = _SEG_MODEL.to(device)
 
@@ -156,12 +185,13 @@ def _auto_person_mask(rgb: torch.Tensor) -> torch.Tensor:
         mask = _fft_blur(mask.clamp(0.0, 1.0), max(1.0, w * 0.006)).clamp(0.0, 1.0)
         # On non-photoreal anime/anthro or extreme close-ups COCO-VOC may miss the subject completely.
         if float(mask.mean().item()) < 0.04:
-            return _fallback_subject_mask(rgb)
-        return mask
+            return _fallback_subject_mask(rgb), "fallback_lraspp_low_area"
+        return mask, "lraspp_mobilenet_v3_large"
     except Exception as exc:
         logger.warning("FlammaAutoCinema3D: person segmentation unavailable (%s); using offline prior", exc)
         _SEG_LOAD_FAILED = True
-        return _fallback_subject_mask(rgb)
+        _SEG_LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+        return _fallback_subject_mask(rgb), "fallback_error"
 
 
 def grade_tensor_auto_cinema_3d(
@@ -174,7 +204,8 @@ def grade_tensor_auto_cinema_3d(
     use_person_mask: bool = True,
     deblock_shadows: bool = False,
 ) -> torch.Tensor:
-    """Apply Auto-Cinema 3D (v1.1 or v1.0) to a single (H, W, 3) float32 sRGB tensor in [0, 1]."""
+    """Apply Auto-Cinema 3D (fuji_open, v1.1, or v1.0) to a single (H, W, 3) float32 sRGB tensor in [0, 1]."""
+    t0 = time.perf_counter()
     src = rgb.float().clamp(0.0, 1.0)
     if strength <= 0.0:
         return src
@@ -188,10 +219,12 @@ def grade_tensor_auto_cinema_3d(
         if m.shape != (h, w):
             m = F.interpolate(m.unsqueeze(0).unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False).squeeze(0).squeeze(0)
         m = m.clamp(0.0, 1.0)
+        mask_backend = "external"
     elif use_person_mask:
-        m = _auto_person_mask(src)
+        m, mask_backend = _auto_person_mask(src)
     else:
         m = _fallback_subject_mask(src)
+        mask_backend = "fallback_disabled"
 
     o = _rgb_to_oklab(src)
 
@@ -205,7 +238,8 @@ def grade_tensor_auto_cinema_3d(
     L_sub = L[::2, ::2].reshape(-1)
     p50 = float(torch.median(L_sub).item())
     p92 = float(torch.quantile(L_sub, 0.92).item())
-    night = max(0.0, min(1.0, (0.48 - p50) / 0.16)) * max(0.25, min(1.0, (0.86 - p92) / 0.18))
+    raw_night = max(0.0, min(1.0, (0.48 - p50) / 0.16)) * max(0.25, min(1.0, (0.86 - p92) / 0.18))
+    night = min(raw_night, 0.25) if version == "fuji_open" else raw_night
     hi_bright = max(0.0, min(1.0, (p92 - 0.72) / 0.14))
 
     lamp = ((L - 0.74) / 0.08).clamp(0.0, 1.0)
@@ -250,7 +284,7 @@ def grade_tensor_auto_cinema_3d(
     hal_day = torch.tensor((1.0, 0.82, 0.64), device=device)
     hal_night = torch.tensor((1.0, 0.44, 0.18), device=device)
     hal_col = (1.0 - night) * hal_day + night * hal_night
-    hal_w = (0.07 + (0.085 if v11 else 0.09) * night)
+    hal_w = 0.07 + (0.085 if v11 else 0.09) * night
     lin_rgb = lin_rgb + hal_w * hal.unsqueeze(-1) * hal_col
 
     # 4. Adaptive filmic contrast + Fuji Eterna highlight ceiling + skin & shadow tint
@@ -284,7 +318,7 @@ def grade_tensor_auto_cinema_3d(
 
     # 5. Matte film black toe
     L2 = o[..., 0]
-    t = (0.095 * (1.0 - night) + (0.092 if v11 else 0.078) * night)
+    t = 0.095 * (1.0 - night) + (0.092 if v11 else 0.078) * night
     o[..., 0] = torch.where(L2 < 2.0 * t, t + (L2 * L2) / (4.0 * t), L2)
 
     # 6. Optical lens vignette
@@ -311,6 +345,15 @@ def grade_tensor_auto_cinema_3d(
     out = _linear_to_srgb(_oklab_to_linear_rgb(o)).clamp(0.0, 1.0)
     if strength < 1.0:
         out = src * (1.0 - strength) + out * strength
+
+    _STATUS["frames_processed"] += 1
+    _STATUS["last_version"] = version
+    _STATUS["last_strength"] = round(float(strength), 4)
+    _STATUS["last_night_raw"] = round(raw_night, 4)
+    _STATUS["last_night_used"] = round(night, 4)
+    _STATUS["last_mask_backend"] = mask_backend
+    _STATUS["last_mask_mean"] = round(float(m.mean().item()), 4)
+    _STATUS["last_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
     return out
 
 
@@ -320,8 +363,8 @@ class FlammaAutoCinema3D:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "version": (["v1.1", "v1.0"], {"default": "v1.1"}),
-                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05}),
+                "version": (["fuji_open", "v1.1", "v1.0"], {"default": "v1.1"}),
+                "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "grain_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 2.0, "step": 0.1}),
                 "use_person_mask": ("BOOLEAN", {"default": True}),
                 "deblock_shadows": ("BOOLEAN", {"default": False}),
@@ -377,10 +420,34 @@ class FlammaAutoCinema3D:
         return (torch.stack(out_list, dim=0),)
 
 
+def _register_cinema_routes() -> None:
+    """Register lightweight read-only GET /flamma/cinema_status on ComfyUI PromptServer."""
+    global _ROUTES_REGISTERED
+    if _ROUTES_REGISTERED:
+        return
+    try:
+        from aiohttp import web
+        from server import PromptServer
+
+        instance = getattr(PromptServer, "instance", None)
+        if instance is None:
+            return
+
+        @instance.routes.get("/flamma/cinema_status")
+        async def flamma_cinema_status(_request):
+            return web.json_response(get_cinema_status())
+
+        _ROUTES_REGISTERED = True
+    except Exception:
+        pass
+
+
+_register_cinema_routes()
+
 NODE_CLASS_MAPPINGS = {
     "FlammaAutoCinema3D": FlammaAutoCinema3D,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "FlammaAutoCinema3D": "Flamma Auto-Cinema 3D (v1.1)",
+    "FlammaAutoCinema3D": "Flamma Auto-Cinema 3D",
 }
